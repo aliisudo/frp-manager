@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# aliisudo | @ali_sudo_of | manager v1.0.0
+# aliisudo | @ali_sudo_of | manager v1.1.0
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -9,11 +9,10 @@ for dep in python3 sha256sum mktemp systemctl; do
     command -v "$dep" >/dev/null || { echo "Missing $dep" >&2; exit 1; }
 done
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' || { echo "Python 3.8+ required." >&2; exit 1; }
-expected='812959b3ee12310e12de487668b7ea4362f7e98e1f9191dcdede830bfb6a0219'
-source_url='https://raw.githubusercontent.com/aliisudo/frp-manager/v1.0.0/frp-manager'
+expected='e1e3ed02744f85c7946820ec8decc5c3d8f71e44d6cd5ccdfbe72dac38a7a4f8'
+source_url='https://raw.githubusercontent.com/aliisudo/frp-manager/v1.1.0/frp-manager'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-printf '\n  FRP MANAGER    v1.0.0    |    @ali_sudo_of\n\n'
 args=()
 if [[ ${1:-} == --offline ]]; then
     [[ -n ${2:-} ]] || { echo "Provide the offline bundle directory." >&2; exit 1; }
@@ -25,9 +24,12 @@ else
 fi
 [[ $# == 0 || ( $# == 1 && $1 == --no-menu ) ]] || { echo "Usage: bash frp-setup.sh [--offline DIR] [--no-menu]" >&2; exit 1; }
 printf '%s  %s\n' "$expected" "$tmp/frp-manager" | sha256sum --check --status || { echo "Manager checksum mismatch." >&2; exit 1; }
-python3 -I "$tmp/frp-manager" install "${args[@]}"
-if [[ $# == 0 && -t 0 ]]; then
-    /usr/local/bin/frp-manager
-else
+if [[ ${1:-} == --no-menu ]]; then
+    python3 -I "$tmp/frp-manager" install "${args[@]}"
     echo "Open the menu with frp-manager"
+elif [[ -t 0 ]]; then
+    python3 -I "$tmp/frp-manager" menu "${args[@]}"
+else
+    echo "Run interactively with bash frp-setup.sh or use --no-menu to install." >&2
+    exit 1
 fi

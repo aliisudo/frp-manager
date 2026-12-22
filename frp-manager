@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import subprocess as sp
@@ -20,7 +19,7 @@ import tarfile
 import tempfile
 import time
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 CORE = '0.72.1'
 RELEASE = 'https://github.com/aliisudo/frp-manager/releases/download/core-v' + CORE
 SHA = {
@@ -72,7 +71,37 @@ def atomic(path, content, mode=0o600):
         finally:
             temp.unlink(missing_ok=True)
 
-def unit_file(kind):
+def say(text, ok=False):
+    color='32' if ok else '34'
+    tag='[✓]' if ok else '[+]'
+    msg=f'{tag} {text}'
+    if sys.stdout.isatty():
+        msg=f'\033[0;{color}m{msg}\033[0m'
+    print(msg,flush=True)
+
+def systemd_version():
+    # The running manager can differ from the installed systemctl after an upgrade.
+    current=sp.run(['systemctl','show','--property=Version','--value'],
+                   stdout=sp.PIPE,stderr=sp.DEVNULL,text=True)
+    match=re.match(r'(\d+)',current.stdout.strip())
+    if not match:
+        return int(sp.check_output(['systemctl','--version']).split()[1])
+    return int(match.group(1))
+
+def unit_file(kind, version):
+    if version>=250:
+        launch=f"""LoadCredential=config.toml:{ETC}/{kind}/%i.toml
+ExecStart={BIN}/{KINDS[kind]} -c %d/config.toml"""
+    else:
+        # PID 1 opens the private file. Only a locked-down runtime copy is
+        # accessible to the dynamic service user. No token in argv or env.
+        runtime=f'frp-manager-{kind}-%i'
+        launch=f"""RuntimeDirectory={runtime}
+RuntimeDirectoryMode=0700
+UMask=0077
+StandardInput=file:{ETC}/{kind}/%i.toml
+ExecStart=/bin/sh -ec 'cat > /run/{runtime}/config.toml && exec {BIN}/{KINDS[kind]} -c /run/{runtime}/config.toml'"""
+
     return f"""[Unit]
 Description=FRP Manager {kind} %i
 Wants=network-online.target
@@ -80,8 +109,7 @@ After=network-online.target
 [Service]
 Type=exec
 DynamicUser=yes
-LoadCredential=config.toml:{ETC}/{kind}/%i.toml
-ExecStart={BIN}/{KINDS[kind]} -c %d/config.toml
+{launch}
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
@@ -97,21 +125,25 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 """.encode()
 
-def bundle(directory):
+def bundle(directory,version):
     machine=platform.machine()
     arch={'x86_64':'amd64','aarch64':'arm64','armv7l':'arm','armv6l':'arm'}.get(machine)
     check(arch, 'Unsupported CPU '+machine)
+    say(f'Using verified release FRP {CORE} (linux_{arch})')
     base=f'frp_{CORE}_linux_{arch}'
     name=base+'.tar.gz'
     with tempfile.TemporaryDirectory() as tmp:
         if directory:
             archive=Path(directory)/name
+            say(f'Reading {archive}')
         else:
             archive=Path(tmp)/name
-            run('curl','-q','-fsSL','--proto','=https','--proto-redir','=https','--retry','3',
+            say('Downloading '+RELEASE+'/'+name)
+            run('curl','-q','-fL' if sys.stdout.isatty() else '-fsSL','--proto','=https','--proto-redir','=https','--retry','3',
                 '--connect-timeout','15','--max-time','240','-o',archive, RELEASE+'/'+name)
         raw=archive.read_bytes()
         check(sha(raw)==SHA[arch],'FRP SHA-256 mismatch')
+        say('SHA-256 verified. Extracting...')
         import io
         with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as tar:
             result={PROGRAM:Path(__file__).read_bytes()}
@@ -119,7 +151,7 @@ def bundle(directory):
                 member=tar.getmember(base+'/'+exe)
                 check(member.isfile(), 'Unexpected archive entry')
                 result[BIN/exe]=tar.extractfile(member).read()
-                result[UNITS/f'frp-manager-{kind}@.service']=unit_file(kind)
+                result[UNITS/f'frp-manager-{kind}@.service']=unit_file(kind,version)
             return result
 
 def state(strict=True):
@@ -138,27 +170,54 @@ def state(strict=True):
 def save(m):
     atomic(MANIFEST, (json.dumps(m,indent=2,sort_keys=True)+'\n').encode())
 
+def update(m, version):
+    check(m['version'] in ('1.0.0',VERSION) and m['core']==CORE,'Incompatible existing version')
+    new={PROGRAM:Path(__file__).read_bytes()}
+    for kind in KINDS:
+        new[UNITS/f'frp-manager-{kind}@.service']=unit_file(kind,version)
+    diff={p:v for p,v in new.items() if sha(v)!=m['files'][str(p)]}
+    if not diff:
+        say('Already installed. Configuration preserved.',True)
+        return
+    old={p:p.read_bytes() for p in diff}
+    try:
+        for path,content in diff.items():
+            atomic(path,content,0o755 if path==PROGRAM else 0o644)
+            m['files'][str(path)]=sha(content)
+        ctl('daemon-reload')
+        m['version']=VERSION
+        save(m)
+    except BaseException:
+        for path,data in old.items():
+            atomic(path,data,0o755 if path==PROGRAM else 0o644)
+        ctl('daemon-reload')
+        raise
+    say('Manager updated. Existing configurations and services preserved.',True)
+
 def install(directory=None):
+    say('Starting FRP installation...')
+    version=systemd_version()
     if MANIFEST.exists():
-        m=state()
-        check(m['version']==VERSION and sha(Path(__file__).read_bytes())==m['files'][str(PROGRAM)],
-              'Different installation detected. Back up and remove before changing versions.')
-        print('Already installed. Configuration preserved.')
+        update(state(),version)
         return
     for p in FILES+FOLDERS:
         check(not p.exists() and not p.is_symlink(),f'Existing unmanaged path {p}. Aborting.')
-    check(int(sp.check_output(['systemctl','--version']).split()[1])>=250,'systemd 250 or later required')
-    parts=bundle(directory)
+    parts=bundle(directory,version)
     made=[]
     try:
+        say('Creating config folders...')
         for folder in FOLDERS:
             folder.mkdir(mode=0o700)
             made.append(folder)
+        say('Installing frpc and frps...')
         for f,data in parts.items():
+            if f.parent==UNITS:
+                say(f'Writing {f.name}...')
             atomic(f,data,0o755 if f.parent==BIN else 0o644)
             made.append(f)
         for exe in KINDS.values():
             check(sp.check_output([BIN/exe,'--version'],text=True).strip()==CORE,'Core version mismatch')
+        say(f'Reloading systemd {version}...')
         ctl('daemon-reload')
         save(dict(version=VERSION,core=CORE,files={str(f):sha(v) for f,v in parts.items()},instances=[]))
     except BaseException:
@@ -166,7 +225,7 @@ def install(directory=None):
             f.rmdir() if f.is_dir() else f.unlink(missing_ok=True)
         ctl('daemon-reload')
         raise
-    print(f'Installed frp-manager {VERSION} and FRP {CORE}. No listener started.')
+    say(f'FRP {CORE} installed and services created.',True)
 
 def instance(key):
     check(re.fullmatch(r'(server|client):[A-Za-z0-9][A-Za-z0-9_-]{0,47}',key),
@@ -266,6 +325,8 @@ transport.tcpMux = {str(mux).lower()}
 transport.tcpMuxKeepaliveInterval = 10
 transport.heartbeatTimeout = 90
 """
+    if proto=='quic':
+        shared+='transport.quic.keepalivePeriod = 10\ntransport.quic.maxIdleTimeout = 30\ntransport.quic.maxIncomingStreams = 100000\n'
     if kind=='server':
         data=f'bindAddr = "{ipaddress.ip_address(host)}"\nproxyBindAddr = "{ipaddress.ip_address(bind)}"\nbindPort = {p}\n'
         if proto in ('kcp','quic'):
@@ -354,18 +415,49 @@ def uninstall():
 def ask(label,default=''):
     return input(label+(' ['+default+']' if default else '')+': ').strip() or default
 
+def select(options, label, default=''):
+    for idx,option in enumerate(options,1):
+        print(f'{idx}) {option}')
+    result=ask(label,default)
+    check(result in [str(i+1) for i in range(len(options))],'Invalid selection')
+    return options[int(result)-1]
+
+def yes(label):
+    result=ask(label+' (y/n)','n').lower()
+    check(result in ('y','n'),'Enter y or n')
+    return result=='y'
+
 def create(kind):
     server=kind=='server'
-    host=ask('Listen IP','0.0.0.0') if server else ask('Server IP or DNS name')
-    bind=ask('Published ports listen IP','0.0.0.0') if server else ''
-    p=port(ask('Server port','7000'))
-    name=ask('Instance name',str(p))
-    proto=ask('Transport (tcp/websocket/quic/kcp)','tcp').lower()
-    mux=ask('TCP mux (y/n)','n').lower()=='y'
-    token=getpass.getpass('Shared token (16+ characters): ')
-    expose='' if server else ask('TCP ports (e.g. 8000,9000-9003)')
-    compress=not server and ask('Compression (y/n)','n').lower()=='y'
-    configure(kind+':'+name,generator(kind,host,p,proto,mux,token,expose,compress,bind))
+    say('FRP '+kind.title()+' Setup')
+    if server:
+        host='::' if socket.has_ipv6 and Path('/proc/net/if_inet6').exists() else '0.0.0.0'
+        print('Listening on all interfaces. For local-only binding use the CLI.')
+        p=port(ask('Enter bindPort','7000'))
+        print('Enable Quic or KCP ? (default = 2):')
+        proto=select(['none','quic','kcp'],'Protocol','2')
+        if proto=='none':
+            proto='tcp'
+        mux=yes('Enable TCP Mux')
+        token=getpass.getpass('Enter auth token (16+ characters): ')
+        expose,compress='',False
+    else:
+        host=address(ask('Server IP or DNS name'))
+        p=port(ask('Server port','7000'))
+        token=getpass.getpass('Auth token (16+ characters): ')
+        print('Choose transport protocol:')
+        proto=select(PROTOCOLS,'Option','1')
+        mux=yes('Enable TCP Mux')
+        print('[!] Compression can increase RAM usage.')
+        compress=yes('Enable Compression')
+        expose=ask('Local ports to expose (e.g. 22,6000-6006,6007)')
+    key=kind+':'+str(p)
+    if key in state()['instances']:
+        key=kind+':'+ask('Port name already used. Enter another instance name')
+    content=generator(kind,host,p,proto,mux,token,expose,compress,host if server else '0.0.0.0')
+    say('Writing config to '+str(instance(key)[1]))
+    configure(key,content)
+    say(kind.title()+' setup complete.',True)
 
 def edit(key):
     check(key in state()['instances'],'Unknown instance')
@@ -378,45 +470,86 @@ def edit(key):
         run(*shlex.split(editor),tmp)
         configure(key,tmp.read_bytes(),True)
 
-def menu():
+def advanced():
+    say('Advanced Configuration Management')
+    kind=select(['Server Configuration','Client Configuration','Back'],'Choose an option')
+    if kind=='Back':
+        return
+    prefix=kind.split()[0].lower()+':'
+    keys=[key for key in state()['instances'] if key.startswith(prefix)]
+    if not keys:
+        print('No configurations found.')
+        return
+    choice=select(keys+['Back'],'Select configuration to edit')
+    if choice!='Back' and yes('Open private configuration in editor'):
+        edit(choice)
+
+def utilities():
+    say('Optimization Utilities')
+    action=select(['System diagnostics','Start','Restart','Backup','Logs','Back'],'Choose an option')
+    if action=='System diagnostics':
+        print('systemd',systemd_version())
+        for key in ['tcp_congestion_control','tcp_available_congestion_control']:
+            path=Path('/proc/sys/net/ipv4')/key
+            if path.exists():
+                print(key,path.read_text().strip())
+        status()
+    elif action=='Backup':
+        backup()
+    elif action in ('Start','Restart','Logs'):
+        keys=state()['instances']
+        check(keys,'No instances configured')
+        choice=select(keys+([] if action=='Logs' else ['all'])+['Back'],'Select instance')
+        if choice=='Back':
+            return
+        if action=='Logs':
+            run('journalctl','--no-pager','-n','40','-u',instance(choice)[2])
+        else:
+            control(action.lower(),choice)
+
+def menu(directory=None):
     while True:
-        print(f"""
-  ┌──────────────────────────────────────────┐
-  │  FRP MANAGER   {VERSION}    ·    @ali_sudo_of   │
-  └──────────────────────────────────────────┘
-  1  Verify installation     2  Add server
-  3  Add client              4  Edit instance
-  5  Status                  6  Stop managed services
-  7  Start / restart / backup / logs
-  8  Uninstall               9  Exit""")
+        title='=================================\n       FRP Management Tool       \n================================='
+        if sys.stdout.isatty():
+            title='\033[H\033[2J\033[0;34m'+title+'\033[0m'
+        print(title)
+        print("""
+1) Install FRP
+2) Setup FRP Server
+3) Setup FRP Client
+4) Advanced Configuration
+5) Show Status
+6) Stop All Services
+7) Optimization Utilities
+8) Remove FRP
+9) Exit
+""")
         try:
-            choice=ask('Select','9')
-            if choice=='9':return
-            if choice=='1':install()
+            choice=input('Choose an option [1-9]: ').strip()
+            print()
+            if choice=='9':
+                return
+            if choice=='1':
+                install(directory)
+            elif not MANIFEST.exists():
+                print('Choose 1 to install FRP first.')
             elif choice=='2':create('server')
             elif choice=='3':create('client')
-            elif choice=='4':
-                status()
-                edit(ask('Instance (server:NAME / client:NAME)'))
+            elif choice=='4':advanced()
             elif choice=='5':status()
             elif choice=='6':
-                if ask('Stop all managed instances? Type yes')=='yes':control('stop','all')
-            elif choice=='7':
-                op=ask('Action (start/restart/backup/logs)')
-                if op=='backup':backup()
-                elif op in ('start','restart'):control(op,ask('Instance','all'))
-                elif op=='logs':
-                    key=ask('Instance')
-                    check(key in state()['instances'],'Unknown instance')
-                    run('journalctl','--no-pager','-n','40','-u',instance(key)[2])
+                if yes('Stop all managed instances?'):control('stop','all')
+            elif choice=='7':utilities()
             elif choice=='8':
                 status()
                 if ask('Delete all managed configurations, units and executables? Type REMOVE')=='REMOVE':
                     uninstall()
                     return
-            else: print('Unknown choice')
-        except (ValueError,OSError,sp.CalledProcessError) as err:
+            else:
+                print('Unknown choice')
+        except (ValueError,OSError,sp.CalledProcessError,tarfile.TarError,KeyError) as err:
             print('Error:',err,file=sys.stderr)
+        input('Press Enter to continue...')
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -424,7 +557,8 @@ def main():
     sub=parser.add_subparsers(dest='action')
     install_cmd=sub.add_parser('install')
     install_cmd.add_argument('--offline',metavar='DIRECTORY')
-    for verb in ['status','menu','backup']:sub.add_parser(verb)
+    sub.add_parser('menu').add_argument('--offline',metavar='DIRECTORY')
+    for verb in ['status','backup']:sub.add_parser(verb)
     for verb in ['start','stop','restart','edit']:
         sub.add_parser(verb).add_argument('instance')
     for kind in KINDS:
@@ -454,7 +588,7 @@ def main():
         if act=='install':install(args.offline)
         elif act=='uninstall':uninstall()
         elif act=='status':status()
-        elif act=='menu':menu()
+        elif act=='menu':menu(getattr(args,'offline',None))
         elif act=='backup':backup()
         elif act=='edit':edit(args.instance)
         elif act in KINDS:

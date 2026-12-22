@@ -1,5 +1,8 @@
 """Non-privileged tests. Does not install anything or open sockets."""
 from pathlib import Path
+import contextlib
+import io
+from unittest.mock import patch, Mock
 import hashlib
 import runpy
 import unittest
@@ -15,6 +18,33 @@ class Check(unittest.TestCase):
         for arch,digest in mod['SHA'].items():
             self.assertIn(digest+'  frp_'+mod['CORE']+'_linux_'+arch+'.tar.gz',
                           (root/'core/SHA256SUMS').read_text())
+
+    def test_service_versions(self):
+        for kind in ('server','client'):
+            for version in (245,249,250,255):
+                unit=mod['unit_file'](kind,version).decode()
+                self.assertIn('DynamicUser=yes',unit)
+                self.assertEqual('LoadCredential=' in unit, version>=250)
+                self.assertEqual('%d/config.toml' in unit, version>=250)
+                if version<250:
+                    self.assertIn('RuntimeDirectoryMode=0700',unit)
+                    self.assertIn('UMask=0077',unit)
+                    self.assertIn(f'StandardInput=file:/etc/frp-manager/{kind}/%i.toml',unit)
+
+    def test_menu(self):
+        for inputs in (['9'],['1','','9']):
+            out=io.StringIO()
+            installer=Mock()
+            with patch.dict(mod['menu'].__globals__,install=installer), contextlib.redirect_stdout(out), patch('builtins.input',side_effect=inputs) as read:
+                mod['menu']('/offline')
+            self.assertIn('FRP Management Tool',out.getvalue())
+            self.assertIn('1) Install FRP',out.getvalue())
+            self.assertIn('9) Exit',out.getvalue())
+            if inputs[0]=='9':
+                installer.assert_not_called()
+            else:
+                installer.assert_called_once_with('/offline')
+                self.assertEqual(read.call_args_list[1].args[0],'Press Enter to continue...')
 
     def test_inputs(self):
         for value in ('0','65536','-1','1,1','20-1','1,2-3,3','1\n[[proxies]]'):
